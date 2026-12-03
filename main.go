@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
@@ -20,11 +21,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/http2"
 
 	"fuck_baidunetdisk/internal/filetxn"
+	"fuck_baidunetdisk/internal/mempatch"
 	"fuck_baidunetdisk/internal/opstate"
 )
 
@@ -60,11 +63,18 @@ type clientTarget struct {
 }
 
 func banner() {
-	fmt.Printf("fuck_baidunetdisk %s - 百度网盘无限加速下载券工具\n", version)
-	fmt.Println("作者：Futureppo | 项目地址：https://github.com/Futureppo/fuck_baidunetdisk")
+	fmt.Printf("fuck_baidunetdisk %s - 百度网盘加速工具（纯内存隐身模式 / 可选 MITM 模式）\n", version)
+	fmt.Println("原作者：Futureppo | 原项目：https://github.com/Futureppo/fuck_baidunetdisk")
 	fmt.Println()
 	printDisclaimer()
 	fmt.Println()
+}
+
+func defaultRunMode() string {
+	if mempatch.Supported() {
+		return "memory"
+	}
+	return "mitm"
 }
 
 func main() {
@@ -75,10 +85,14 @@ func runMain() int {
 	setupConsole()
 	banner()
 
-	seconds := flag.Int("seconds", 0, "提速时长（秒），不填写则运行时提示输入")
+	mode := flag.String("mode", defaultRunMode(), "运行模式：memory（Windows x64 默认，纯内存零证书零代理）或 mitm（旧版代理抓包重写）")
+	probe := flag.Bool("probe", false, "仅在 memory 模式下只读校验目标进程与补丁位点，不写入内存")
+	launch := flag.Bool("launch", false, "memory 模式下若客户端未运行则自动启动 BaiduNetdisk.exe")
+	noMinos := flag.Bool("no-minos", false, "memory 模式下跳过 minosagent.dll 日志上报拦截")
+	seconds := flag.Int("seconds", 0, "提速时长（秒）；memory 模式下 0 表示持续运行直至退出，mitm 模式下不填写则提示输入")
 	restore := flag.Bool("restore", false, "恢复客户端代理配置后退出")
 	uninstall := flag.Bool("uninstall", false, "恢复配置并移除本工具安装的证书、状态和备份")
-	yes := flag.Bool("yes", false, "配合 -uninstall 跳过交互确认")
+	yes := flag.Bool("yes", false, "跳过交互确认（配合 -uninstall 或非交互启动 -mode memory）")
 	forceHosts := flag.Bool("force-hosts-backup", false, "仅 Unix 可用：用 hosts 备份覆盖当前 hosts")
 	flag.Usage = func() {
 		fmt.Println("用法：fuck_baidunetdisk [参数]")
@@ -98,9 +112,40 @@ func runMain() int {
 	if *restore {
 		return runRestore()
 	}
-	if !requireConsent() {
-		fmt.Println("未同意免责声明，已退出。")
+
+	selectedMode := strings.ToLower(strings.TrimSpace(*mode))
+	if selectedMode != "memory" && selectedMode != "mitm" {
+		fmt.Printf("错误：未知模式 %q，仅支持 memory 或 mitm。\n", *mode)
+		if !*yes {
+			pause()
+		}
 		return ExitFailure
+	}
+	if selectedMode == "memory" && !mempatch.Supported() {
+		fmt.Printf("错误：%v（请改用 -mode mitm）。\n", mempatch.ErrUnsupportedPlatform)
+		if !*yes {
+			pause()
+		}
+		return ExitFailure
+	}
+
+	if *probe {
+		if selectedMode != "memory" {
+			fmt.Println("错误：-probe 仅支持 -mode memory。")
+			return ExitFailure
+		}
+		return runMemoryProbe(*noMinos)
+	}
+
+	if !(selectedMode == "memory" && *yes) {
+		if !requireConsent() {
+			fmt.Println("未同意免责声明，已退出。")
+			return ExitFailure
+		}
+	}
+
+	if selectedMode == "memory" {
+		return runMemoryMode(*seconds, *launch, *noMinos, *yes)
 	}
 
 	lock, err := AcquireLock(appDir())
@@ -141,6 +186,107 @@ func runMain() int {
 		pause()
 		return ExitCodeFor(err)
 	}
+	return ExitOK
+}
+
+func runMemoryProbe(noMinos bool) int {
+	err := mempatch.Probe(mempatch.Options{
+		ProbeOnly: true,
+		NoMinos:   noMinos,
+		Logf:      logLine,
+	})
+	if err != nil {
+		logLine("探针校验失败：%v", err)
+		return ExitFailure
+	}
+	return ExitOK
+}
+
+func findClientExeForMemoryLaunch() (string, error) {
+	for _, exe := range clientCandidates() {
+		if fileExists(exe) {
+			return exe, nil
+		}
+	}
+	path, err := promptClientExe()
+	if err != nil {
+		return "", err
+	}
+	if path == "" {
+		return "", errUserCancel
+	}
+	return path, nil
+}
+
+func runMemoryMode(seconds int, autoLaunch, noMinos, yes bool) int {
+	lock, err := AcquireLock(appDir())
+	if err != nil {
+		if errors.Is(err, ErrLocked) {
+			fmt.Println("已有一个实例在运行，请先退出该实例。")
+		} else {
+			fmt.Println("获取单实例锁失败：", err)
+		}
+		return ExitFailure
+	}
+	defer lock.Release()
+
+	var clientExe string
+	if autoLaunch {
+		clientExe, err = findClientExeForMemoryLaunch()
+		if err != nil {
+			if errors.Is(err, errUserCancel) {
+				fmt.Println("已取消。")
+				return ExitOK
+			}
+			fmt.Println("查找客户端路径失败：", err)
+			if !yes {
+				pause()
+			}
+			return ExitFailure
+		}
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	doneCh := make(chan struct{})
+	var closeOnce sync.Once
+	markDone := func() { closeOnce.Do(func() { close(doneCh) }) }
+	defer markDone()
+
+	installConsoleCloseHandler(func() bool {
+		cancel()
+		select {
+		case <-doneCh:
+			return true
+		case <-time.After(3 * time.Second):
+			return false
+		}
+	})
+
+	var dur time.Duration
+	if seconds > 0 {
+		dur = time.Duration(seconds) * time.Second
+	}
+
+	runErr := mempatch.Run(ctx, mempatch.Options{
+		Duration:   dur,
+		NoMinos:    noMinos,
+		AutoLaunch: autoLaunch,
+		ClientExe:  clientExe,
+		Logf:       logLine,
+	})
+	markDone()
+
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		logLine("纯内存模式运行失败：%v", runErr)
+		fmt.Println("错误：", runErr)
+		if !yes {
+			pause()
+		}
+		return ExitFailure
+	}
+	logLine("纯内存隐身模式已安全退出并完成无痕还原。")
 	return ExitOK
 }
 

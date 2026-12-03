@@ -7,9 +7,10 @@ import (
 
 func printDisclaimer() {
 	fmt.Println("==================== 免责声明 / 使用须知 ====================")
-	fmt.Println("本工具通过本地代理、HTTPS 中间人证书和响应重写实现，")
-	fmt.Println("会修改证书信任区、客户端代理或系统 hosts，监听本地端口，")
-	fmt.Println("并结束/重启百度网盘进程。使用前请完整阅读以下内容：")
+	fmt.Println("本工具默认（Windows x64）采用纯内存隐身模式（零证书、零代理、")
+	fmt.Println("不改动磁盘文件、退出自动还原内存字节）；可选旧版 MITM 模式或")
+	fmt.Println("macOS/Linux 版本则会安装本地 CA 证书、修改代理或 hosts、监听")
+	fmt.Println("本地端口并重启客户端。使用前请完整阅读以下内容：")
 	fmt.Println()
 	fmt.Println("1. 非官方性质：本项目为个人开源项目，与百度公司及百度网盘官方")
 	fmt.Println("   无任何关联，不代表、也未获得其授权、认可或支持。")

@@ -9,12 +9,24 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"fuck_baidunetdisk/internal/filetxn"
+	"fuck_baidunetdisk/internal/mempatch"
 	"fuck_baidunetdisk/internal/opstate"
 )
+
+func TestDefaultRunMode(t *testing.T) {
+	want := "mitm"
+	if runtime.GOARCH == "amd64" {
+		want = "memory"
+	}
+	if got := defaultRunMode(); got != want {
+		t.Fatalf("defaultRunMode() = %q, want %q (supported=%v)", got, want, mempatch.Supported())
+	}
+}
 
 func TestResolveClientManual(t *testing.T) {
 	dir := t.TempDir()

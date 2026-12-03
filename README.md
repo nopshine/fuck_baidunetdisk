@@ -1,8 +1,8 @@
 <h1 align="center">fuck_baidunetdisk</h1>
 
 <p align="center">
-  <strong>百度网盘客户端加速下载工具</strong><br>
-  <sub>无限加速券 · 无限加速时间</sub>
+  <strong>百度网盘加速下载工具（路线 B 纯内存隐身增强版）</strong><br>
+  <sub>Windows x64 默认零证书 · 零代理 · 零磁盘修改 · 退出全字节无痕还原</sub>
 </p>
 
 <p align="center">
@@ -47,11 +47,48 @@
 实测单张提速券超过约 5 分钟下载会降速，重新开一张卷继续用就可以了，建议将单次时长小于 300 秒。
 
 
+## 路线 B：Windows x64 纯内存隐身模式（默认，`-mode memory`）
+
+针对原版 HTTPS 中间人劫持方案在部分客户端版本中存在的“安装本地根证书 / 改写 `ProxySetting.ini` / 5 分钟后限速失效 / 明文伪造包特征”问题，本分支在 Windows x64 下默认启用 **纯内存隐身模式（Mode-B5）**：
+
+- **零侵入环境**：不安装任何 CA 根证书、不修改客户端代理设置与 hosts、不改动磁盘上的任何程序文件、不强杀或重启正在运行的百度网盘进程。
+- **动态 PE 特征码定位（免硬编码偏移）**：运行时通过 `.pdata` 函数边界、`RIP`-relative 字符串交叉引用与特征码自动定位全部 21 处关键位点（`baidunetdiskhost.exe` 加载的 `kernel.dll` 19 处 + `BaiduNetdisk.exe` / `BaiduNetdiskUnite.exe` 的 `minosagent.dll` 2 处），适配不同版本并支持动态追踪新拉起的工作进程。
+- **无 `CreateRemoteThread` + 协议零异常隔离**：不使用远程线程注入伪造 `TryVipToken`，通过 `P10a..P10e` 屏蔽客户端向百度服务器拼接 `&sup=1` 与 SVIP 入口参数，保留原生 `AntiCheat` 校验逻辑，仅在本地解除 `TokenBucket` / `get_download_token` 限速闸与 PCDN（`onecloud_http`）连接上限，并拦截本地速度遥测上报（`download_common` / `qingluan` / `minosagent`）。
+- **无痕还原与失效保护**：写入前逐一校验原版字节（不一致即 fail-closed 拒绝写入）；退出、`Ctrl+C` 或关闭控制台窗口时逆序写回原始字节并读取复验。
+
+### 实测数据与客观边界（BaiduNetdisk `8.10.5.101`，普通非 VIP 账号，无加速券）
+
+1. **热门有 PCDN 节点资源（`C524000.part4.rar` 等）**：
+   - 未注入基线：均值约 `262.7 KB/s`（进度增量约 `84 KB/s`），活跃 TCP 连接 `12`。
+   - 路线 B 内存解锁（PCDN `onecloud_http` + 多连接）：磁盘平均写入 **`6,231.3 KB/s`（约 `6.1 MB/s`，23.7x）**，峰值 **`24,608.0 KB/s`（`24.0 MB/s`）**，活跃 TCP 连接 **`17..73`**，退出后 100% 字节无痕还原。
+2. **冷门零 PCDN 资源（`SX7153.rar删`，`onecloud_http_count=0`）**：
+   - `Mode-B5` 下成功把内核 `cdn_speed_limit` / `set_cdn_speed_limit` 解锁至 `524,288,000`（500 MB/s）并将 `TcpEst` 从 `12` 扩至 `30`，同时内存日志中 `&sup=1`、`TryVipToken`、`svip access`、`anticheat`、`403` 全部为 **`0`**；但因全网无 PCDN/P2P 节点，主 CDN 单流仍受百度服务端按账号限速（约 `114 KB/s`）。
+   - **提速原理与边界**：所有纯客户端方案都无法绕过百度主 CDN 服务端对普通账号单流下发的硬限速；本工具真正释放的是客户端本地被人为封印的 PCDN 并发与本地令牌桶上限，有 PCDN 源的资源可跑满高速，完全无 PCDN 源的冷门资源速度提升有限。
+
+### Windows 快速用法
+
+```powershell
+# 1. 只读探针校验（不修改任何内存，验证所有补丁位点与原版字节）
+fuck_baidunetdisk-windows-x64.exe -mode memory -probe
+
+# 2. 启动纯内存隐身模式（推荐；持续守护运行，按 Ctrl+C 自动还原退出）
+fuck_baidunetdisk-windows-x64.exe -yes
+
+# 3. 定时运行 300 秒后自动无痕还原退出；若网盘未启动可加 -launch 自动拉起
+fuck_baidunetdisk-windows-x64.exe -seconds 300 -launch -yes
+
+# 4. 如需回退使用旧版 HTTPS MITM 抓包重写模式
+fuck_baidunetdisk-windows-x64.exe -mode mitm
+```
+
+---
+
 ## 支持平台
 
-| 平台 | 接管方式 | 权限 | 客户端代理 |
+| 平台 | 默认接管方式 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| Windows | 客户端代理指向本地随机端口 | 当前用户 | 自动配置 |
+| Windows x64 | **纯内存隐身模式（`-mode memory`）** / 可选 `-mode mitm` | 当前用户 | 默认零证书零代理，无痕还原 |
+| Windows x86 / ARM64 | 客户端代理指向本地随机端口（`-mode mitm`） | 当前用户 | 自动配置 |
 | macOS | `/etc/hosts` + 本地 80/443 | `sudo` | 需设置为“不使用代理” |
 | Linux | `/etc/hosts` + 本地 80/443 | `sudo` | 需设置为“不使用代理” |
 
@@ -104,15 +141,19 @@ ARM64 设备使用 `fuck_baidunetdisk-linux-arm64`。启动后同样请将客户
 ## 命令行参数
 
 ```text
-fuck_baidunetdisk[.exe] [-seconds N] [-restore] [-uninstall [-yes]] [-force-hosts-backup]
+fuck_baidunetdisk[.exe] [-mode memory|mitm] [-probe] [-launch] [-no-minos] [-seconds N] [-restore] [-uninstall [-yes]] [-force-hosts-backup]
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `-seconds N` | 提速时长，单位为秒；不填写或小于等于 0 时运行时提示输入。 |
-| `-restore` | 恢复本次运行记录的代理配置或 `/etc/hosts`，并仅在客户端原先正在运行且为自动模式时重启客户端。 |
+| `-mode memory\|mitm` | 运行模式：Windows x64 默认 `memory`（纯内存隐身，零证书零代理）；其他平台/架构默认 `mitm`。 |
+| `-probe` | 仅在 `memory` 模式下只读检查目标进程与全部补丁位点字节，不修改内存。 |
+| `-launch` | `memory` 模式下若客户端尚未运行则自动启动 `BaiduNetdisk.exe`。 |
+| `-no-minos` | `memory` 模式下跳过对 `minosagent.dll` 的客户端日志上报拦截。 |
+| `-seconds N` | 提速时长，单位为秒；`memory` 模式下默认 `0`（持续守护直至 `Ctrl+C` 或关闭窗口），`mitm` 模式下不填写或小于等于 0 时运行时提示输入。 |
+| `-restore` | 恢复 `mitm` 模式记录的代理配置或 `/etc/hosts`，并仅在客户端原先正在运行且为自动模式时重启客户端。 |
 | `-uninstall` | 完整卸载：恢复运行时配置，移除本工具安装的系统/客户端证书信任与追加块，删除 CA、操作记录和备份。 |
-| `-yes` | 配合 `-uninstall` 跳过交互确认，供脚本使用。 |
+| `-yes` | 跳过交互确认（可用于 `-uninstall` 或非交互启动 `-mode memory`）。 |
 | `-force-hosts-backup` | 仅 Unix 可用：显式使用 `/etc/hosts.fuck_baidunetdisk.bak` 覆盖当前 hosts，会丢弃之后的修改；默认绝不使用。 |
 
 macOS/Linux 使用 `-restore` 或 `-uninstall` 时同样需要 `sudo`：
