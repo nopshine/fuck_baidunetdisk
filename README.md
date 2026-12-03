@@ -52,7 +52,7 @@
 针对原版 HTTPS 中间人劫持方案在部分客户端版本中存在的“安装本地根证书 / 改写 `ProxySetting.ini` / 5 分钟后限速失效 / 明文伪造包特征”问题，本分支在 Windows x64 下默认启用 **纯内存隐身模式（Mode-B5）**：
 
 - **零侵入环境**：不安装任何 CA 根证书、不修改客户端代理设置与 hosts、不改动磁盘上的任何程序文件、不强杀或重启正在运行的百度网盘进程。
-- **动态 PE 特征码定位（免硬编码偏移）**：运行时通过 `.pdata` 函数边界、`RIP`-relative 字符串交叉引用与特征码自动定位全部 21 处关键位点（`baidunetdiskhost.exe` 加载的 `kernel.dll` 19 处 + `BaiduNetdisk.exe` / `BaiduNetdiskUnite.exe` 的 `minosagent.dll` 2 处），适配不同版本并支持动态追踪新拉起的工作进程。
+- **动态 PE 特征码定位（免硬编码偏移）**：运行时通过 `.pdata` 函数边界、`RIP`-relative 字符串交叉引用与特征码自动定位全部 22 处关键位点（`baidunetdiskhost.exe` 加载的 `kernel.dll` 20 处 + `BaiduNetdisk.exe` / `BaiduNetdiskUnite.exe` 的 `minosagent.dll` 2 处），适配不同版本并支持动态追踪新拉起的工作进程。
 - **无 `CreateRemoteThread` + 协议零异常隔离**：不使用远程线程注入伪造 `TryVipToken`，通过 `P10a..P10e` 屏蔽客户端向百度服务器拼接 `&sup=1` 与 SVIP 入口参数，保留原生 `AntiCheat` 校验逻辑，仅在本地解除 `TokenBucket` / `get_download_token` 限速闸与 PCDN（`onecloud_http`）连接上限，并拦截本地速度遥测上报（`download_common` / `qingluan` / `minosagent`）。
 - **无痕还原与失效保护**：写入前逐一校验原版字节（不一致即 fail-closed 拒绝写入）；退出、`Ctrl+C` 或关闭控制台窗口时逆序写回原始字节并读取复验。
 

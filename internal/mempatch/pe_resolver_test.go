@@ -1,6 +1,7 @@
 package mempatch
 
 import (
+	"bytes"
 	"os"
 	"testing"
 )
@@ -80,15 +81,19 @@ func TestResolveLocalBaiduDLLs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveKernelPatches failed: %v", err)
 	}
-	if len(patches) != 19 {
-		t.Fatalf("got %d kernel patches, want 19", len(patches))
+	if len(patches) != 20 {
+		t.Fatalf("got %d kernel patches, want 20", len(patches))
 	}
 
 	idxByName := make(map[string]int, len(patches))
+	icfGetterOrig := []byte{0x8B, 0x41, 0x08, 0xC3}
 	for i, p := range patches {
 		idxByName[p.Name] = i
 		if p.RVA == 0 || len(p.ExpectedOrig) == 0 || len(p.PatchBytes) == 0 {
 			t.Fatalf("invalid patch entry %+v", p)
+		}
+		if len(p.ExpectedOrig) >= len(icfGetterOrig) && bytes.Equal(p.ExpectedOrig[:len(icfGetterOrig)], icfGetterOrig) {
+			t.Fatalf("regression: patch %s targets ICF-folded short getter (% X) @0x%08x", p.Name, p.ExpectedOrig, p.RVA)
 		}
 	}
 
@@ -102,7 +107,8 @@ func TestResolveLocalBaiduDLLs(t *testing.T) {
 		"P10c:keep_normal_method_download",
 		"P10d:keep_normal_p2p_cfg_query",
 		"P10e:keep_normal_upload_report",
-		"P1g:TB1::get_rate",
+		"P1g_cdn:Kernel::get_cdn_speed_limit",
+		"P1g_total:Kernel::get_total_speed_limit",
 	} {
 		idx, exists := idxByName[mustBefore]
 		if !exists {

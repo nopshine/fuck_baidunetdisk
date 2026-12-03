@@ -333,13 +333,90 @@ func buildNopJmpFromJE(orig []byte) ([]byte, error) {
 	return patch, nil
 }
 
-// ResolveKernelPatches dynamically resolves all 19 Route-B Mode-B5 stealth patches in kernel.dll
-// without any hardcoded RVAs, ordered so network-quarantine sites (P10a..P10e) and P1g apply before P9.
+// resolveKernelSpeedLimitThunk locates a unique two-hop Kernel speed-limit getter thunk
+// inside caller: `call t1` -> `jmp t2; int3` -> `<innerPrefix> jmp tb1GetRateRVA; int3`.
+// We patch t1 directly rather than TB1::get_rate because MSVC /OPT:ICF folds TB1::get_rate
+// with unrelated 4-byte struct getters (e.g. piece request offset getters).
+func (img *PEImage) resolveKernelSpeedLimitThunk(name string, caller FuncRange, tb1GetRateRVA uint32, innerPrefix []byte) (PatchSpec, error) {
+	if caller.End <= caller.Begin+5 || caller.Begin < img.textVA {
+		return PatchSpec{}, fmt.Errorf("%s 调用函数范围无效: 0x%x..0x%x", name, caller.Begin, caller.End)
+	}
+	chunk, err := img.ReadBytesAtRVA(caller.Begin, int(caller.End-caller.Begin))
+	if err != nil {
+		return PatchSpec{}, fmt.Errorf("%s 读取调用函数失败: %w", name, err)
+	}
+	innerLen := len(innerPrefix) + 6
+	seen := make(map[uint32]struct{})
+	var matches []uint32
+
+	for k := 0; k+5 <= len(chunk); k++ {
+		if chunk[k] != 0xE8 {
+			continue
+		}
+		disp := int32(binary.LittleEndian.Uint32(chunk[k+1 : k+5]))
+		t1Signed := int64(caller.Begin) + int64(k) + 5 + int64(disp)
+		if t1Signed < int64(img.textVA) || t1Signed+6 > int64(img.textVA)+int64(len(img.textData)) {
+			continue
+		}
+		t1 := uint32(t1Signed)
+		b1, err := img.ReadBytesAtRVA(t1, 6)
+		if err != nil || b1[0] != 0xE9 || b1[5] != 0xCC {
+			continue
+		}
+		disp1 := int32(binary.LittleEndian.Uint32(b1[1:5]))
+		t2Signed := int64(t1) + 5 + int64(disp1)
+		if t2Signed < int64(img.textVA) || t2Signed+int64(innerLen) > int64(img.textVA)+int64(len(img.textData)) {
+			continue
+		}
+		t2 := uint32(t2Signed)
+		b2, err := img.ReadBytesAtRVA(t2, innerLen)
+		if err != nil {
+			continue
+		}
+		if len(innerPrefix) > 0 && !bytes.Equal(b2[:len(innerPrefix)], innerPrefix) {
+			continue
+		}
+		jmpOff := len(innerPrefix)
+		if b2[jmpOff] != 0xE9 || b2[jmpOff+5] != 0xCC {
+			continue
+		}
+		disp2 := int32(binary.LittleEndian.Uint32(b2[jmpOff+1 : jmpOff+5]))
+		t3Signed := int64(t2) + int64(jmpOff) + 5 + int64(disp2)
+		if t3Signed == int64(tb1GetRateRVA) {
+			if _, ok := seen[t1]; !ok {
+				seen[t1] = struct{}{}
+				matches = append(matches, t1)
+			}
+		}
+	}
+
+	if len(matches) != 1 {
+		return PatchSpec{}, fmt.Errorf("%s 匹配 thunk 数量=%d（期望 1）", name, len(matches))
+	}
+	targetRVA := matches[0]
+	orig, err := img.ReadBytesAtRVA(targetRVA, 6)
+	if err != nil {
+		return PatchSpec{}, err
+	}
+	return PatchSpec{
+		Name:         name,
+		ModuleName:   "kernel.dll",
+		RVA:          targetRVA,
+		ExpectedOrig: orig,
+		PatchBytes:   []byte{0xB8, 0x00, 0x00, 0x40, 0x1F, 0xC3}, // mov eax, 0x1F400000; ret
+	}, nil
+}
+
+// ResolveKernelPatches dynamically resolves all 20 Route-B Mode-B5 stealth patches in kernel.dll
+// without any hardcoded RVAs, ordered so network-quarantine sites (P10a..P10e) and dedicated
+// Kernel speed-limit getter thunks (P1g_cdn, P1g_total) apply before P9.
+// Never patch TokenBucket1::get_rate directly because MSVC /OPT:ICF folds it with unrelated
+// 4-byte field getters (such as piece-request offset getters).
 func ResolveKernelPatches(img *PEImage, moduleBase uintptr) ([]PatchSpec, error) {
 	if img == nil {
 		return nil, errors.New("kernel PEImage 为空")
 	}
-	out := make([]PatchSpec, 0, 19)
+	out := make([]PatchSpec, 0, 20)
 
 	// 1. P1: TokenBucket::set_rate
 	p1AOB := []byte{
@@ -456,7 +533,7 @@ func ResolveKernelPatches(img *PEImage, moduleBase uintptr) ([]PatchSpec, error)
 		})
 	}
 
-	// 8. Locate P9 (is_try_speedup) and its jump thunk (applied LAST among stealth sites, AFTER P10a..P10e + P1g)
+	// 8. Locate P9 (is_try_speedup) and its jump thunk (applied LAST among stealth sites, AFTER P10a..P10e + P1g_cdn/P1g_total)
 	p9AOB := []byte{0x8A, 0x81, 0xF8, 0x01, 0x00, 0x00, 0xC3}
 	p9Hits := img.FindAOBInText(p9AOB)
 	if len(p9Hits) != 1 {
@@ -573,7 +650,8 @@ func ResolveKernelPatches(img *PEImage, moduleBase uintptr) ([]PatchSpec, error)
 	}
 	out = append(out, p10e)
 
-	// 13. P1g: TokenBucket1::get_rate right before P1 (mov eax, [rcx+8]; ret; int3; int3 -> mov eax, 500MB; ret)
+	// 13. Locate TokenBucket1::get_rate ONLY as an anchor (never patch it directly due to MSVC ICF),
+	// then resolve the dedicated, non-ICF Kernel::get_cdn_speed_limit & Kernel::get_total_speed_limit thunks.
 	p1gLo := uint32(0)
 	if p1RVA > 0x200 {
 		p1gLo = p1RVA - 0x200
@@ -581,14 +659,29 @@ func ResolveKernelPatches(img *PEImage, moduleBase uintptr) ([]PatchSpec, error)
 	p1gAOB := []byte{0x8B, 0x41, 0x08, 0xC3, 0xCC, 0xCC}
 	p1gHits := img.FindAOBInRange(p1gAOB, p1gLo, p1RVA)
 	if len(p1gHits) != 1 {
-		return nil, fmt.Errorf("P1g:TB1::get_rate 匹配数=%d（期望 1）", len(p1gHits))
+		return nil, fmt.Errorf("TB1::get_rate 锚点匹配数=%d（期望 1）", len(p1gHits))
 	}
-	out = append(out, PatchSpec{
-		Name: "P1g:TB1::get_rate", ModuleName: "kernel.dll", ModuleBase: moduleBase, RVA: p1gHits[0],
-		ExpectedOrig: append([]byte(nil), p1gAOB...), PatchBytes: []byte{0xB8, 0x00, 0x00, 0x40, 0x1F, 0xC3},
-	})
+	tb1GetRateRVA := p1gHits[0]
 
-	// 14. P9: is_try_speedup — MUST be appended strictly AFTER P10a..P10e and P1g
+	cdnFn, err := img.resolveUniqueFuncByString("use_svip_download_strategy", true, true)
+	if err != nil {
+		return nil, fmt.Errorf("定位 cdn_speed_limit_dispatch 失败: %w", err)
+	}
+	p1gCdn, err := img.resolveKernelSpeedLimitThunk("P1g_cdn:Kernel::get_cdn_speed_limit", cdnFn, tb1GetRateRVA, nil)
+	if err != nil {
+		return nil, err
+	}
+	p1gCdn.ModuleBase = moduleBase
+	out = append(out, p1gCdn)
+
+	p1gTotal, err := img.resolveKernelSpeedLimitThunk("P1g_total:Kernel::get_total_speed_limit", tokenFns[0], tb1GetRateRVA, []byte{0x48, 0x83, 0xC1, 0x70})
+	if err != nil {
+		return nil, err
+	}
+	p1gTotal.ModuleBase = moduleBase
+	out = append(out, p1gTotal)
+
+	// 14. P9: is_try_speedup — MUST be appended strictly AFTER P10a..P10e and P1g_cdn/P1g_total
 	out = append(out, PatchSpec{
 		Name: "P9:is_try_speedup", ModuleName: "kernel.dll", ModuleBase: moduleBase, RVA: p9RVA,
 		ExpectedOrig: append([]byte(nil), p9AOB...), PatchBytes: []byte{0xB0, 0x01, 0xC3},
